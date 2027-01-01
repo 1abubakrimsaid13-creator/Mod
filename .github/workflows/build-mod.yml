@@ -1,0 +1,98 @@
+name: Build Whispering Ledger 0.5 MOD
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "zz_cheat_mod.rpyc"
+      - ".github/workflows/build-mod.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Android signing tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends apksigner zipalign
+
+      - name: Download original APK from release 1.0.9
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download 1.0.9 -R "${{ github.repository }}" --pattern "whispering.ledger-Public-0.4.7.apk" --dir work
+          ls -lh work/zz_cheat_mod.rpyc 2>/dev/null || ls -lh zz_cheat_mod.rpyc
+          ls -lh work/whispering.ledger-Public-0.4.7.apk
+
+      - name: Inject zz_cheat_mod.rpyc and rebuild unsigned APK
+        run: |
+          python3 - <<'PY'
+          import os, zipfile
+
+          src_apk = "work/whispering.ledger-Public-0.4.7.apk"
+          unsigned_apk = "work/unsigned.apk"
+          mod_rpyc = "zz_cheat_mod.rpyc"
+
+          assert os.path.isfile(mod_rpyc), "zz_cheat_mod.rpyc not found"
+          print("Injecting mod size:", os.path.getsize(mod_rpyc))
+
+          with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(unsigned_apk, "w", allowZip64=True) as zout:
+              for item in zin.infolist():
+                  name = item.filename
+                  if name.startswith("META-INF/") and (
+                      name.upper().endswith(".SF")
+                      or name.upper().endswith(".RSA")
+                      or name.upper().endswith(".DSA")
+                      or name.upper().endswith(".EC")
+                      or name.upper() == "META-INF/MANIFEST.MF"
+                  ):
+                      continue
+                  if name == "assets/x-game/x-zz_cheat_mod.rpyc":
+                      continue
+                  info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+                  info.compress_type = item.compress_type
+                  info.external_attr = item.external_attr
+                  info.internal_attr = item.internal_attr
+                  info.flag_bits = item.flag_bits & ~0x08
+                  zout.writestr(info, zin.read(item.filename))
+              mod_info = zipfile.ZipInfo("assets/x-game/x-zz_cheat_mod.rpyc", date_time=(2026, 1, 1, 0, 0, 0))
+              mod_info.compress_type = zipfile.ZIP_STORED
+              with open(mod_rpyc, "rb") as mf:
+                  zout.writestr(mod_info, mf.read())
+
+          print("Built unsigned APK:", os.path.getsize(unsigned_apk), "bytes")
+          PY
+          rm -f work/whispering.ledger-Public-0.4.7.apk
+
+      - name: Align, sign, and verify APK
+        run: |
+          zipalign -f -p 4 work/unsigned.apk work/aligned.apk
+          rm -f work/unsigned.apk
+          keytool -genkeypair -v -keystore work/mod.keystore -storepass android -alias modkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Mod, OU=Mod, O=Mod, L=Mod, S=Mod, C=US"
+          apksigner sign --ks work/mod.keystore --ks-pass pass:android --key-pass pass:android --ks-key-alias modkey --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out work/whispering.ledger-Public-0.5-MOD.apk work/aligned.apk
+          rm -f work/aligned.apk work/mod.keystore
+          apksigner verify --verbose work/whispering.ledger-Public-0.5-MOD.apk | head -n 15
+          zipalign -c 4 work/whispering.ledger-Public-0.5-MOD.apk
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("work/whispering.ledger-Public-0.5-MOD.apk") as z:
+              info = z.getinfo("assets/x-game/x-zz_cheat_mod.rpyc")
+              print("mod entry:", info.filename, "compress=", info.compress_type, "size=", info.file_size, "total=", len(z.infolist()))
+              assert info.compress_type == 0 and info.file_size > 0
+          PY
+          ls -lh work/whispering.ledger-Public-0.5-MOD.apk
+          sha256sum work/whispering.ledger-Public-0.5-MOD.apk
+
+      - name: Upload whispering.ledger-Public-0.5-MOD.apk to release 1.0.9
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload 1.0.9 work/whispering.ledger-Public-0.5-MOD.apk -R "${{ github.repository }}" --clobber
+          gh release view 1.0.9 -R "${{ github.repository }}" --json url,assets --jq '{url, assets: [.assets[] | {name, size}]}'
